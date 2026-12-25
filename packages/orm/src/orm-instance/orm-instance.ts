@@ -826,6 +826,7 @@ const addInitHooksToRelations = (
     const hooks = initHooks.get(table) as RecordUnknown | undefined;
     if (!hooks) continue;
 
+    query.q.hasRelationInitHooks = true;
     const q = query.q as unknown as RecordUnknown;
     for (const key in hooks) {
       const added = hooks[key] as Iterable<unknown>;

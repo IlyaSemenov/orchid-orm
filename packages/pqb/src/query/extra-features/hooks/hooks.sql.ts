@@ -93,8 +93,8 @@ export const addTableHook = (
   } else if (
     ctx === ctx.topCtx ||
     dontAddTableHook ||
-    ctx.topCtx.q?.from ||
-    ctx.topCtx.q?.union
+    ((ctx.topCtx.q?.from || ctx.topCtx.q?.union) &&
+      (select || throwOnNotFound || !data.hasRelationInitHooks))
   ) {
     // An inline sub-query must not replace the hook data of the main query, except for:
     // - `dontAddTableHook`: a CTE of `delete` still replaces it (#1120);

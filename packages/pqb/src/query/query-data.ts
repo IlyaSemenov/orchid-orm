@@ -212,6 +212,8 @@ export interface QueryData
   defaults?: RecordUnknown;
   // available computed columns, this can be set when selecting from a `with` expression
   runtimeComputeds?: ComputedColumns;
+  // set by the ORM on a relation query that got hooks from `init` of the related table
+  hasRelationInitHooks?: boolean;
   // selected computed columns
   selectedComputeds?: ComputedColumns;
   // a set for deduplication of hooks added dynamically from the sub queries

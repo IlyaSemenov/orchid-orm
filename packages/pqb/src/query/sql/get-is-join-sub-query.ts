@@ -38,6 +38,7 @@ export const skipQueryKeysForSubQuery: RecordBoolean = {
   logger: true,
   autoPreparedStatements: true,
   catch: true,
+  hasRelationInitHooks: true,
 };
 
 // extracted from `join` to prevent circular dependencies between query join and sql join
