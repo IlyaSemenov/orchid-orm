@@ -788,6 +788,318 @@ describe('relations', () => {
     });
   });
 
+  describe('hooks registered in `init` (#952)', () => {
+    const { defineTable } = createTableFactory({ snakeCase: true });
+
+    const calls: unknown[] = [];
+
+    const UserTable = defineTable('user', (t) => ({
+      id: t.identity().primaryKey(),
+      name: t.text(),
+      userKey: t.text(),
+      password: t.text().setOnCreate(() => 'column hook'),
+      picture: t
+        .text()
+        .nullable()
+        .setOnCreate(() => 'column hook'),
+      ...t.timestamps(),
+    }))
+      .relations((user) => ({
+        profile: user('id').hasOne(() => ProfileTable('userId')),
+        posts: user('id').hasMany(() => PostTable('userId')),
+        chats: user('id', 'userKey')
+          .hasAndBelongsToMany(() => ChatTable('idOfChat', 'chatKey'))
+          .through('chatUser', ['userId', 'userKey'], ['chatId', 'chatKey']),
+      }))
+      .init((_orm, hooks) => {
+        hooks.beforeCreate(({ set }) => {
+          set({ password: 'init hook' });
+        });
+      });
+
+    const ProfileTable = defineTable('profile', (t) => ({
+      id: t.identity().primaryKey(),
+      userId: t.integer().nullable(),
+      profileKey: t.text(),
+      ...t.timestamps(),
+    }))
+      .relations((profile) => ({
+        // this `through` relation depends on the `posts` relation of the user table
+        posts: profile.hasMany(() => PostTable.through('user', 'posts')),
+        user: profile('userId').belongsTo(() => UserTable('id')),
+      }))
+      .init((_orm, hooks) => {
+        hooks.beforeCreate(() => {
+          calls.push('profile beforeCreate');
+        });
+      });
+
+    const ChatTable = defineTable('chat', (t) => ({
+      idOfChat: t.identity().primaryKey(),
+      title: t.text(),
+      chatKey: t.text(),
+      ...t.timestamps(),
+    })).init((_orm, hooks) => {
+      hooks.beforeCreate(() => {
+        calls.push('chat beforeCreate');
+      });
+    });
+
+    const PostTable = defineTable('post', (t) => ({
+      id: t.identity().primaryKey(),
+      userId: t.integer().nullable(),
+      title: t.text(),
+      body: t.text(),
+      ...t.timestamps(),
+    }))
+      .relations((post) => ({
+        user: post('userId').belongsTo(() => UserTable('id')),
+      }))
+      .init((_orm, hooks) => {
+        const push =
+          (name: string) =>
+          (rows: { title: string }[]): void => {
+            calls.push([name, rows.map((row) => row.title)]);
+          };
+
+        hooks.beforeQuery(() => {
+          calls.push('beforeQuery');
+        });
+        hooks.afterQuery(() => {
+          calls.push('afterQuery');
+        });
+        hooks.beforeCreate(({ set }) => {
+          calls.push('beforeCreate');
+          set({ body: 'init hook' });
+        });
+        hooks.afterCreate(['title'], push('afterCreate'));
+        hooks.afterCreateCommit(['title'], push('afterCreateCommit'));
+        hooks.beforeUpdate(() => {
+          calls.push('beforeUpdate');
+        });
+        hooks.afterUpdate(['title'], push('afterUpdate'));
+        hooks.afterUpdateCommit(['title'], push('afterUpdateCommit'));
+        hooks.beforeDelete(() => {
+          calls.push('beforeDelete');
+        });
+        hooks.afterDelete(['title'], push('afterDelete'));
+        hooks.afterDeleteCommit(['title'], push('afterDeleteCommit'));
+      });
+
+    const tables = {
+      user: UserTable,
+      profile: ProfileTable,
+      chat: ChatTable,
+      post: PostTable,
+    };
+
+    const schema = () => 'schema';
+    const createOrm = () =>
+      orchidORMWithAdapter({ ...ormParams, schema }, tables);
+
+    // hooks of another instance of the same tables must not add up
+    createOrm();
+    const orm = createOrm();
+
+    const userData = { name: 'name', userKey: 'key', password: 'password' };
+    const postData = { title: 'title', body: 'body' };
+
+    const createHooks = [
+      'beforeCreate',
+      ['afterCreate', ['title']],
+      ['afterCreateCommit', ['title']],
+    ];
+    const updateHooks = [
+      'beforeUpdate',
+      ['afterUpdate', ['updated']],
+      ['afterUpdateCommit', ['updated']],
+    ];
+    const deleteHooks = [
+      'beforeDelete',
+      ['afterDelete', ['updated']],
+      ['afterDeleteCommit', ['updated']],
+    ];
+
+    beforeEach(() => {
+      calls.length = 0;
+    });
+
+    it('should run for a nested create, update, and delete', async () => {
+      const user = await orm.user.create({
+        ...userData,
+        posts: { create: [postData] },
+      });
+      expect(calls).toEqual(createHooks);
+
+      calls.length = 0;
+      await orm.user.find(user.id).update({
+        posts: {
+          update: { where: { title: 'title' }, data: { title: 'updated' } },
+        },
+      });
+      expect(calls).toEqual(updateHooks);
+
+      calls.length = 0;
+      await orm.user
+        .find(user.id)
+        .update({ posts: { delete: { title: 'updated' } } });
+      expect(calls).toEqual(deleteHooks);
+    });
+
+    it('should run for a nested update in `upsert` of the parent', async () => {
+      const { id } = await orm.user.create({
+        ...userData,
+        posts: { create: [postData] },
+      });
+
+      calls.length = 0;
+      const res = await orm.user
+        .select('id')
+        .find(id)
+        .upsert({
+          update: {
+            posts: {
+              update: { where: { title: 'title' }, data: { title: 'updated' } },
+            },
+          },
+          create: userData,
+        });
+
+      expect(res).toEqual({ id });
+      expect(calls).toEqual(updateHooks);
+    });
+
+    it('should run for a nested create in `orCreate` when the first query finds no parent', async () => {
+      const orCreate = (id: number) =>
+        orm.user
+          .select('id')
+          .find(id)
+          .orCreate({ ...userData, posts: { create: [postData] } });
+
+      const { id } = await orCreate(0);
+      expect(calls).toEqual(createHooks);
+
+      const [post] = await orm.post.where({ userId: id });
+      expect(post.body).toBe('init hook');
+
+      calls.length = 0;
+      expect(await orCreate(id)).toEqual({ id });
+      expect(calls).toEqual([]);
+    });
+
+    it('should run for a nested create when the parent selects the relation', async () => {
+      const beforeQuery = jest.fn();
+
+      const user = await orm.user
+        .create({ ...userData, posts: { create: [postData] } })
+        .select({ posts: (q) => q.posts.select('title') })
+        .beforeQuery(() => beforeQuery());
+
+      expect(user).toEqual({ posts: [{ title: 'title' }] });
+      expect(calls).toEqual(createHooks);
+      // for the `INSERT`, and for the `SELECT` that loads the relation
+      expect(beforeQuery).toHaveBeenCalledTimes(2);
+    });
+
+    it('should set values of the related table in a nested create of any depth', async () => {
+      const create = { ...userData, posts: { create: [postData] } };
+
+      for (const user of [
+        { create },
+        { connectOrCreate: { where: { id: 0 }, create } },
+      ]) {
+        const profile = await orm.profile.create({ profileKey: 'key', user });
+
+        const posts = await orm.profile.queryRelated('posts', profile);
+
+        expect(posts).toMatchObject([{ title: 'title', body: 'init hook' }]);
+      }
+    });
+
+    it('should set values when `queryRelated` creates a record for a column value', async () => {
+      const user = await orm.user.create(userData);
+
+      await orm.user.create({
+        ...userData,
+        name: () =>
+          orm.user.queryRelated('posts', user).create(postData).get('title'),
+      });
+
+      const posts = await orm.user.queryRelated('posts', user);
+
+      expect(posts).toMatchObject([{ title: 'title', body: 'init hook' }]);
+    });
+
+    it('should run for `queryRelated` and `chain`, including `through` relations', async () => {
+      const withQueryHooks = (hooks: unknown[]) => [
+        'beforeQuery',
+        ...hooks.slice(0, 2),
+        'afterQuery',
+        hooks[2],
+      ];
+
+      const user = await orm.user.create({
+        ...userData,
+        profile: { create: { profileKey: 'key' } },
+      });
+      const profile = await orm.profile.where({ userId: user.id }).take();
+
+      calls.length = 0;
+      await orm.user.queryRelated('posts', user).create(postData);
+      expect(calls).toEqual(withQueryHooks(createHooks));
+
+      calls.length = 0;
+      await orm.profile
+        .queryRelated('posts', profile)
+        .where({ title: 'title' })
+        .update({ title: 'updated' });
+      expect(calls).toEqual(withQueryHooks(updateHooks));
+
+      calls.length = 0;
+      await orm.user
+        .find(user.id)
+        .chain('posts')
+        .where({ title: 'updated' })
+        .delete();
+      expect(calls).toEqual(withQueryHooks(deleteHooks));
+    });
+
+    it('should run for reads with `queryRelated` and `chain`', async () => {
+      const user = await orm.user.create(userData);
+
+      calls.length = 0;
+      await orm.user.queryRelated('posts', user);
+      expect(calls).toEqual(['beforeQuery', 'afterQuery']);
+
+      calls.length = 0;
+      await orm.user.find(user.id).chain('posts');
+      expect(calls).toEqual(['beforeQuery', 'afterQuery']);
+    });
+
+    it('should run for `hasOne` and `hasAndBelongsToMany` relations', async () => {
+      await orm.user.create({
+        ...userData,
+        profile: { create: { profileKey: 'key' } },
+        chats: { create: [{ title: 'title', chatKey: 'key' }] },
+      });
+
+      expect(calls).toEqual(['profile beforeCreate', 'chat beforeCreate']);
+    });
+
+    it('should run for a `belongsTo` relation together with hooks of columns', async () => {
+      const post = await orm.post.create({
+        ...postData,
+        user: { create: userData },
+      });
+
+      const user = await orm.post
+        .queryRelated('user', post)
+        .select('password', 'picture');
+
+      expect(user).toEqual({ password: 'init hook', picture: 'column hook' });
+    });
+  });
+
   describe('makeHelper', () => {
     it('should fit into `makeHelper` function', async () => {
       const fn = db.post.makeHelper((q) => q.select('Post.Title'));

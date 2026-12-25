@@ -1,5 +1,34 @@
 # Breaking changes
 
+## orchid-orm 1.79.0
+
+Previously, hooks registered in `init` were silently skipped when the table was accessed through a relation. Now they run:
+
+- Nested `create`, `update`, and `delete` run the `before*` and `after*` hooks of their action.
+- `queryRelated` and `chain` run the same hooks as a direct query to the table, including `beforeQuery` and `afterQuery` for reads.
+
+```ts
+export const PostTable = defineTable('post', (t) => ({
+  ...postColumns,
+})).init((_orm, hooks) => {
+  hooks.beforeCreate(({ set }) => set({ slug: 'from hook' }));
+});
+
+// before: `slug` is not set
+// after: `slug` is 'from hook'
+await db.user.create({ ...userData, posts: { create: [postData] } });
+```
+
+Before upgrading, check the `init` hooks of tables that are used through relations:
+
+- If your code repeats the work of a hook for such writes, check that the hook does it now, and remove the repeated work.
+- If an `after*` hook of a nested write can throw, wrap the query in a transaction: without it, the query is rejected, but the written records stay in the database.
+- If the related table has an `after*` hook, don't pass the same record to several actions of one nested `update`:
+  - `disconnect` and `add`: the query throws, before it kept the record connected. Use only `add`.
+  - `update` and `delete`: the record is deleted, before it was only updated.
+- If the related table has an `after*` hook and no primary key, don't `set` a `hasOne` record that is already connected: it gets disconnected ([#1114](https://github.com/romeerez/orchid-orm/issues/1114)).
+- If the related table has an `after*` hook, check the writes with `queryRelated` and `chain` that return a column with `get` or `pluck`, or under the name of another column. When the hook requires the same column, they can return a wrong value, like writes made directly to the table ([#1104](https://github.com/romeerez/orchid-orm/issues/1104), [#1121](https://github.com/romeerez/orchid-orm/issues/1121)).
+
 ## orchid-orm 1.78.0
 
 Previously, `set` on `hasAndBelongsToMany` and `hasMany` relations did not

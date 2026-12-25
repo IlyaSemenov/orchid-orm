@@ -153,9 +153,13 @@ If the `after*` hook throws an error, the transaction will be rolled back and th
 This makes `after*` hooks the right choice for updating something in a database based on the change, to ensure that all changes were applied, or all changes were rolled back together,
 and it's impossible to have only a partially applied change.
 
+An `after*` hook of a sub-query, such as a nested `create` of a relation, doesn't open a transaction by itself.
+If the whole query runs without a transaction and this hook throws, the query is rejected, but the written records stay in the database.
+To roll them back, wrap the query in a [transaction](/guide/transactions).
+
 For example, imagine we're building a messenger, each chat has a column `lastMessageText` which displays the text of the last message.
 We can attach the `afterCreate` hook to a message, require its `chatId` and `text`, and update the `lastMessageText` of the chat in the hook.
-And it won't be possible that the message was created but `lastMessageText` of the chat wasn't updated due to some error.
+With a transaction, it won't be possible that the message was created but `lastMessageText` of the chat wasn't updated due to some error.
 
 `after*` hooks are **not** a right choice for sending emails from it, and performing side effects that are not revertable by a rollback of the transaction.
 For such side effects use [after-commit hooks](#after-commit-hooks).
