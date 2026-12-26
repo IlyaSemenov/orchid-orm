@@ -1043,6 +1043,32 @@ describe('hooks', () => {
       ]);
     });
 
+    it('should pass data to the `after` hook of a sub-query when the table in the database has columns that are not defined', async () => {
+      const table = testDb(
+        'user',
+        (t) => ({
+          id: t.identity().primaryKey(),
+          name: t.text(),
+          password: t.text(),
+        }),
+        undefined,
+        { schema: () => 'schema' },
+      );
+      const fn = jest.fn();
+
+      const res = await table.create({
+        name: () =>
+          table
+            .afterCreate(['name'], (data) => fn(data))
+            .get('name')
+            .insert({ name: 'nested', password: 'password' }),
+        password: 'password',
+      });
+
+      expect(res).toMatchObject({ name: 'nested', password: 'password' });
+      expect(fn.mock.calls).toEqual([[[{ name: 'nested' }]]]);
+    });
+
     it('should set values from `before` hooks in the table of a deeply nested query', async () => {
       const taskId = () =>
         db.task
@@ -1380,6 +1406,22 @@ describe('hooks', () => {
         data: [depData],
         cte: true,
       });
+    });
+
+    it('should throw before writing when the query has a `union`', async () => {
+      const read = db.user.select('Id');
+
+      await expect(
+        read.unionAll(User.select('Id').insert(UserData)),
+      ).rejects.toThrow('Cannot use `union`');
+
+      await expect(
+        read
+          .where({ Id: () => User.get('Id').insert(UserData) })
+          .unionAll(read),
+      ).rejects.toThrow('Cannot use `union`');
+
+      expect(await db.user.count()).toBe(0);
     });
   });
 

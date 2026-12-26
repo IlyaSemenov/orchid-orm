@@ -461,6 +461,8 @@ const internalSelectAllSql = (
     ctx.selectedCount += columnsCount;
   }
 
+  if (!query.selectAllColumns) ctx.selectedAll = true;
+
   return selectAllSql(query, quotedAs, columnsCount, ctx);
 };
 

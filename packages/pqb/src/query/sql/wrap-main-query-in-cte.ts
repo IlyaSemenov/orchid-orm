@@ -29,6 +29,7 @@ export const wrapMainQueryInCte = (
 
   if (!isSubSql && !ctx.cteName) {
     const addNull = ctx.topCtx.cteHooks?.hasSelect;
+    if (ctx.selectedAll) ctx.selectedAllFrom = as;
     ctx.sql = [`SELECT *${addNull ? ', NULL' : ''} FROM ${as}`];
   }
 };

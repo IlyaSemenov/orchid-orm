@@ -14,7 +14,7 @@ import { pushDeleteSql } from '../basic-features/mutate/delete.sql';
 import { _clone } from '../basic-features/clone/clone';
 import { _queryInsert } from '../basic-features/mutate/create';
 import { buildJsonObjectSql, makeRowToJson, makeSql } from '../sql/sql';
-import { MoreThanOneRowError } from '../errors';
+import { MoreThanOneRowError, OrchidOrmInternalError } from '../errors';
 import { QueryInternal } from '../query-internal';
 import { RawSql } from '../expressions/raw-sql';
 import { setMutativeQueriesSelectRelationsStateOnSql } from '../internal-features/mutative-queries-select-relation/mutative-queries-select-relations.sql';
@@ -74,6 +74,10 @@ export interface ToSQLCtx extends ToSqlOptionsInternal, ToSqlValues {
   selectedCount: number;
   cteName?: string;
   wrapAs?: string;
+  // the query selects `*`: the number of columns in the db can differ from `selectedCount`
+  selectedAll?: boolean;
+  // CTE that the main query selects `*` from, set when `selectedAll` is true
+  selectedAllFrom?: string;
 }
 
 export interface ToSQLQuery extends IsQuery {
@@ -387,6 +391,14 @@ export const toSql: ToSql = (
       result.cteHooks = ctx.topCtx.cteHooks;
 
       if (ctx.topCtx.cteHooks.hasSelect) {
+        // the data for hooks is one more row, and the parts of `union` have no column for it
+        if (query.union) {
+          throw new OrchidOrmInternalError(
+            table,
+            'Cannot use `union`, `intersect`, or `except` in a query that runs `after` hooks of a write, or requires a record of a sub-query to exist',
+          );
+        }
+
         if (selectSqlPos !== undefined) {
           result.text = `(${result.text})`;
         }
@@ -424,9 +436,13 @@ export const toSql: ToSql = (
             : emptyArray),
         ];
 
-        result.text += ` UNION ALL SELECT ${'NULL, '.repeat(
-          ctx.selectedCount || 0,
-        )}${buildJsonObjectSql(keyValues)}`;
+        const hookData = buildJsonObjectSql(keyValues);
+        result.text += ctx.selectedAllFrom
+          ? // `NULL` for every column of the CTE, including columns that aren't defined in the table
+            ` UNION ALL SELECT ${ctx.selectedAllFrom}.*, ${hookData} FROM (SELECT) h LEFT JOIN ${ctx.selectedAllFrom} ON false`
+          : ` UNION ALL SELECT ${'NULL, '.repeat(
+              ctx.selectedCount || 0,
+            )}${hookData}`;
       }
     }
   }

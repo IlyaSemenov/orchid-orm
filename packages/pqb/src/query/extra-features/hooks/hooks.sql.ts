@@ -52,7 +52,11 @@ export const addTableHook = (
     afterSaveCommit ||
     afterDeleteCommit;
 
-  if (!select && !hasAfterHook && !throwOnNotFound) {
+  if (
+    !select &&
+    !throwOnNotFound &&
+    (!hasAfterHook || (!hookPurpose && data.hasInitAfterHooks))
+  ) {
     return;
   }
 
