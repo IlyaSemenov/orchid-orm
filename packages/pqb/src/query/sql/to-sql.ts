@@ -58,6 +58,8 @@ interface ToSqlOptionsInternal {
   keepRecordDeps?: boolean | QueryData;
   selectedCount?: number;
   selectList?: string[];
+  // Names in SQL of the CTEs of the source of `EXISTS`, while this `EXISTS` is being built: they are moved out of it.
+  cteNames?: Map<string, string>;
 }
 
 export interface ToSqlValues {
@@ -83,6 +85,9 @@ export interface ToSQLCtx extends ToSqlOptionsInternal, ToSqlValues {
   topCtx: TopToSqlCtx;
   qb: QueryBuilder;
   q: QueryData;
+  topCTE?: TopCTE;
+  // CTEs of the source of `EXISTS` are being built
+  isExistsSource?: true;
   sql: string[];
   selectedCount: number;
   // The query whose SELECT list is being rendered. A get expression retains the query data from when it was created.
@@ -423,8 +428,11 @@ export const toSql: ToSql = (
 
         const { cteHooks } = ctx.topCtx;
         const { tableHooks } = cteHooks;
-        if (query.union && !type) {
-          // the query must fail in the db to not save other writes of the `union`
+        if (
+          (query.union && !type) ||
+          ((type || ctx.hasNonSelect) && ctx.topCTE?.hasSubQueryWith)
+        ) {
+          // the query must fail in the db to not save its writes
           for (const cteName in tableHooks) {
             if (tableHooks[cteName].throwOnNotFound) {
               (cteHooks.ensureCount ??= {})[cteName] ??= { count: 1 };

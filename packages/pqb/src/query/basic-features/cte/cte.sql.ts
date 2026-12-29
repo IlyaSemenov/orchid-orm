@@ -1,5 +1,6 @@
 import { emptyObject, RecordUnknown, setFreeAlias } from '../../../utils';
 import { Expression } from '../../expressions/expression';
+import { RawSql } from '../../expressions/raw-sql';
 import { toSql, ToSQLCtx, ToSQLQuery, TopToSqlCtx } from '../../sql/to-sql';
 import { QueryData, WithItems } from '../../query-data';
 import { Column } from '../../../columns';
@@ -52,6 +53,8 @@ interface DeclaredCte {
 }
 
 export interface TopCTE {
+  // it has CTEs of sub-queries
+  hasSubQueryWith?: true;
   // names that a new CTE can't have, `true` for generated names
   names: RecordUnknown;
   // CTEs by name
@@ -76,20 +79,29 @@ const newTopCte = (ctx: ToSQLCtx): TopCTE => ({
   append: [],
 });
 
-/** Finds a CTE with this name that is visible to the SQL that is being built. */
-const findDeclaredCte = (
+/**
+ * Finds a CTE that is visible to the SQL that is being built.
+ *
+ * @param isSqlName - `name` is the name in SQL, it can differ from the name in `with`
+ */
+const findCte = (
   ctx: ToSQLCtx,
   name: string,
-): DeclaredCte | undefined => {
+  isSqlName?: boolean,
+): { as: string; item?: CteItem } | undefined => {
   let parent: TopToSqlCtx | undefined = ctx;
   let top: TopToSqlCtx;
   do {
     top = parent;
+
+    const as = !isSqlName && top.cteNames?.get(name);
+    if (as) return { as };
+
     if (top.topCTE) {
       const { declared, current, recursive } = top.topCTE;
       const cte = declared.get(name);
       if (cte && (recursive || current === undefined || cte.order < current)) {
-        return cte;
+        return { as: name, item: cte.item };
       }
     }
     // a raw SQL expression can have no parent context
@@ -99,15 +111,55 @@ const findDeclaredCte = (
   return;
 };
 
-/** Checks if a CTE with this name is visible to the SQL that is being built. */
-export const isDeclaredCte = (ctx: ToSQLCtx, name: string): boolean =>
-  !!findDeclaredCte(ctx, name);
+/** Finds the name in SQL of a CTE that is already declared and visible. */
+const findCteItemName = (ctx: ToSQLCtx, item: CteItem): string | undefined => {
+  const name = item.n as string;
+  if (findCte(ctx, name, true)?.item === item) return name;
+
+  let as = name;
+  let cte;
+  while ((cte = findCte(ctx, (as = getMainCteName(as)), true))) {
+    if (cte.item === item) return as;
+  }
+  return;
+};
+
+/** Makes a CTE that has another name in SQL available by its original name too, for raw SQL of other CTEs. */
+const addOriginalCteName = (ctx: ToSQLCtx, item: CteItem, as: string) => {
+  const name = item.n as string;
+  ctx.topCtx.topCTE?.declared.set(name, { order: Infinity, item });
+  addCte(ctx, { n: name, s: new RawSql(`SELECT * FROM "${as}"`) });
+};
+
+/**
+ * Quotes a CTE for `FROM` or `JOIN`. If it has another name in SQL, its original name becomes the alias.
+ * Returns `undefined` if there is no visible CTE with this name.
+ */
+export const quoteCte = (
+  ctx: ToSQLCtx,
+  name: string,
+  alias?: string,
+): string | undefined => {
+  const cte = findCte(ctx, name);
+  if (!cte) return;
+
+  if (cte.as !== name) alias ??= `"${name}"`;
+  return alias ? `"${cte.as}" ${alias}` : `"${cte.as}"`;
+};
 
 /** Quotes the source table, omitting the default schema for a visible CTE. */
-export const quoteSourceTable = (ctx: ToSQLCtx, query: ToSQLQuery): string =>
-  query.q.schema === null && isDeclaredCte(ctx, query.table as string)
-    ? `"${query.table}"`
-    : quoteTableWithSchema(query);
+export const quoteSourceTable = (
+  ctx: ToSQLCtx,
+  query: ToSQLQuery,
+  alias?: string,
+): string => {
+  const cte =
+    query.q.schema === null && quoteCte(ctx, query.table as string, alias);
+  if (cte) return cte;
+
+  const sql = quoteTableWithSchema(query);
+  return alias ? `${sql} ${alias}` : sql;
+};
 
 export const getTopCteSize = ({
   topCtx: { topCTE },
@@ -123,12 +175,17 @@ export const setTopCteSize = ({ topCtx }: ToSQLCtx, size?: number) => {
   }
 };
 
-/** Adds a CTE to the `WITH` of the sub-query. It reads the CTE of the main query that has another name. */
+/** Makes a CTE of the main query available in the sub-query by its original name. */
 const addCteAlias = (ctx: ToSQLCtx, item: CteItem, mainName: string) => {
-  const { append, declared } = ((ctx as TopToSqlCtx).topCTE ??= newTopCte(ctx));
+  const { append, declared } = (ctx.topCTE ??= newTopCte(ctx));
   const name = item.n as string;
-  declared.set(name, { order: append.length, item });
-  append.push([`"${name}" AS (SELECT * FROM "${mainName}")`]);
+  if (mainName === name) {
+    // it's already visible, only the same name in `cteNames` has to be ignored
+    declared.set(name, { order: -1, item });
+  } else {
+    declared.set(name, { order: append.length, item });
+    append.push([`"${name}" AS (SELECT * FROM "${mainName}")`]);
+  }
 };
 
 /** Checks if there is a CTE with raw SQL, also in queries of other CTEs. */
@@ -138,12 +195,21 @@ const hasRawCte = (ctes?: WithItems): boolean | undefined =>
 /** Gets a name for a CTE in the main query, where the name of a table would hide this table from other sub-queries. */
 const getMainCteName = (name: string): string => `${name}#`;
 
+/** Gets a name that no other CTE has. */
+const getFreeCteName = (ctx: ToSQLCtx, name: string): string => {
+  const declared = ctx.topCtx.topCTE?.declared;
+  do {
+    name = getMainCteName(name);
+  } while (declared?.has(name) || findCte(ctx, name, true));
+  return name;
+};
+
 export const ctesToSql = (ctx: ToSQLCtx, ctes?: WithItems): void => {
   const { topCtx } = ctx;
 
   const aliases = ctx !== topCtx && ctx.cteName && topCtx.topCTE?.aliases;
   if (aliases) {
-    (ctx as TopToSqlCtx).topCTE = {
+    ctx.topCTE = {
       ...newTopCte(ctx),
       declared: new Map(aliases.declared),
       append: [...aliases.append],
@@ -152,27 +218,36 @@ export const ctesToSql = (ctx: ToSQLCtx, ctes?: WithItems): void => {
 
   if (!ctes) return;
 
+  // the same CTE may already be visible in an enclosing query
+  ctes = ctes.filter((item, i, all) => {
+    const { n: name } = item;
+    if (typeof name !== 'string') return true;
+
+    let as = aliases
+      ? aliases.declared.get(name)?.item === item && name
+      : findCteItemName(ctx, item);
+    if (!as) return true;
+
+    // it may have another name there
+    if (
+      as !== name &&
+      topCtx.collectsSubQueryCtes &&
+      hasRawCte(all.slice(i + 1))
+    ) {
+      addOriginalCteName(ctx, item, as);
+      as = name;
+    }
+    if (findCte(ctx, name)?.as !== as) addCteAlias(ctx, item, as);
+    return false;
+  });
+  if (!ctes.length) return;
+
   // The main query collects CTEs from its direct sub-queries. Deeper queries have their own `WITH`.
   const isDirectSubQuery = topCtx.collectsSubQueryCtes && ctx !== topCtx;
-  if (!topCtx.collectsSubQueryCtes) {
-    ctes = ctes.filter((item) => {
-      const { n: name } = item;
-      if (typeof name !== 'string') return true;
+  if (!topCtx.collectsSubQueryCtes) ctx = { ...ctx, topCtx: ctx };
 
-      // the same CTE may already be visible in an enclosing query
-      if (findDeclaredCte(ctx, name)?.item === item) return false;
-
-      // or it may be in the main query with another name
-      const mainName = getMainCteName(name);
-      if (findDeclaredCte(ctx, mainName)?.item !== item) return true;
-
-      addCteAlias(ctx, item, mainName);
-      return false;
-    });
-    if (!ctes.length) return;
-
-    ctx = { ...ctx, topCtx: ctx };
-  }
+  // This query is in a CTE of a sub-query. What its own CTEs read can depend on CTEs of that sub-query, so only this query can use them.
+  const isPrivate = aliases && isDirectSubQuery;
 
   // CTEs with these names get other names in the main query. With the default schema, they can't hide a table.
   // Raw SQL can refer to the other CTEs by their names, so they have to keep them, even if they hide a table.
@@ -183,6 +258,8 @@ export const ctesToSql = (ctx: ToSQLCtx, ctes?: WithItems): void => {
 
   const topCTE = (ctx.topCtx.topCTE ??= newTopCte(ctx));
   const { declared } = topCTE;
+  if (isDirectSubQuery) topCTE.hasSubQueryWith = true;
+  const mainNames = new Map<string, string>();
   for (const item of ctes) {
     const { n: name } = item;
     const rename = tableNames?.has(name as string);
@@ -192,30 +269,101 @@ export const ctesToSql = (ctx: ToSQLCtx, ctes?: WithItems): void => {
 
     if (rename) {
       (topCTE.renamed ??= []).push(name as string);
+      mainNames.set(name as string, getFreeCteName(ctx, name as string));
     }
 
     if (typeof name === 'string') {
-      declared.set(rename ? getMainCteName(name) : name, {
+      declared.set(mainNames.get(name) || name, {
         order: Infinity,
-        item,
+        item: isPrivate ? undefined : item,
       });
     }
   }
 
   for (const item of ctes) {
     const name = item.n as string;
-    if (tableNames?.has(name)) {
-      const mainName = getMainCteName(name);
-      addCte(
-        ctx,
-        item.o?.recursive ? { n: mainName, r: item } : { ...item, n: mainName },
-      );
+    const mainName = mainNames.get(name);
+    // `EXISTS` that this sub-query is in can have a CTE with the same name
+    const isInCteNames = isDirectSubQuery && topCtx.cteNames?.has(name);
+    // a recursive CTE refers to itself
+    if (isInCteNames && item.o?.recursive) addCteAlias(ctx, item, name);
+
+    if (mainName) {
+      addRenamedCte(ctx, item, mainName);
       addCteAlias(ctx, item, mainName);
     } else {
       addCte(ctx, item);
+      if (isInCteNames || isPrivate) addCteAlias(ctx, item, name);
     }
   }
 };
+
+/**
+ * Moves `with` of the source of `EXISTS` to the query that this `EXISTS` is in.
+ * New CTEs get other names, so that they don't hide tables and other CTEs, unless raw SQL of a later CTE needs the original name.
+ * The source refers to them by `cteNames` of `ctx`.
+ */
+export const existsCtesToSql = (ctx: ToSQLCtx, ctes: WithItems): void => {
+  const topCTE = (ctx.topCTE ??= newTopCte(ctx));
+  topCTE.hasSubQueryWith = true;
+
+  // the CTEs read each other in the same way as in `WITH` of a sub-query
+  const sourceCtx: ToSQLCtx = {
+    ...ctx,
+    topCtx: ctx,
+    topCTE: undefined,
+    isExistsSource: true,
+  };
+  const cteNames = new Map(ctx.cteNames);
+
+  for (let i = 0; i < ctes.length; i++) {
+    const item = ctes[i];
+    const name = item.n as string;
+
+    // raw SQL of the next CTEs can refer to this one by its name
+    const keepName = hasRawCte(ctes.slice(i + 1));
+
+    let as = findCteItemName(ctx, item);
+    if (!as) {
+      as = keepName ? name : getFreeCteName(sourceCtx, name);
+      topCTE.declared.set(as, { order: Infinity, item });
+
+      // a recursive CTE refers to itself
+      if (item.o?.recursive) addCteAlias(sourceCtx, item, name);
+      addRenamedCte(sourceCtx, item, as);
+    } else if (keepName && as !== name) {
+      addOriginalCteName(sourceCtx, item, as);
+    }
+
+    addCteAlias(sourceCtx, item, as);
+    cteNames.set(name, as);
+  }
+
+  ctx.cteNames = cteNames;
+};
+
+/** Makes CTEs from `with` of the source of `EXISTS` available by their original names to raw SQL in its `FROM`. */
+export const addCteNamesToRawFrom = (
+  ctx: ToSQLCtx,
+  ctes: WithItems | undefined,
+  from: string,
+  quotedAs?: string,
+): string => {
+  const aliases: string[] = [];
+  ctes?.forEach(({ n: name }) => {
+    const as = ctx.cteNames?.get(name as string);
+    if (as && as !== name) {
+      aliases.push(`"${name}" AS (SELECT * FROM "${as}")`);
+    }
+  });
+
+  return aliases.length
+    ? `(WITH ${aliases.join(', ')} SELECT * FROM ${from}) ${quotedAs}`
+    : from;
+};
+
+const addRenamedCte = (ctx: ToSQLCtx, item: CteItem, name: string): void =>
+  addCte(ctx, item.o?.recursive ? { n: name, r: item } : { ...item, n: name });
 
 const addCte = (ctx: ToSQLCtx, item: CteItem): void => {
   // CTEs of a query that is in a CTE itself go before that CTE
@@ -378,8 +526,9 @@ const addTopCteInternal = (
   const prepend: string[] = [];
   stack.push(prepend);
   topCTE.aliases =
-    ctx !== ctx.topCtx && ctx.topCtx.collectsSubQueryCtes
-      ? (ctx as TopToSqlCtx).topCTE
+    (ctx !== ctx.topCtx && ctx.topCtx.collectsSubQueryCtes) ||
+    ctx.isExistsSource
+      ? ctx.topCTE
       : undefined;
 
   const sql = cteToSql(ctx, item, type, dontAddTableHook); // more ctes can be appended here
